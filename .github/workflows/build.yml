@@ -1,27 +1,89 @@
-on: [push, pull_request, workflow_dispatch]
+name: PMW3610 twist diagnostics (right only)
+
+on:
+  push:
+    branches: [diagnostic/pmw3610-twist-scroll]
+  workflow_dispatch:
 
 jobs:
-  verify-pointing:
+  diagnostic:
+    if: github.ref == 'refs/heads/diagnostic/pmw3610-twist-scroll'
     runs-on: ubuntu-latest
+    container:
+      image: zmkfirmware/zmk-build-arm:stable
     steps:
       - uses: actions/checkout@v4
-      - name: Guard scroll and trackball source configuration
-        run: python3 scripts/check_pointing_config.py
-      - name: Test editor-style key changes are allowed and scroll changes rejected
-        run: python3 scripts/test_keymap_editor_guard.py
+      - name: Verify unchanged pointing configuration
+        run: |
+          python3 scripts/check_pointing_config.py
+          python3 scripts/test_keymap_editor_guard.py
+      - name: Fetch pinned ZMK and PMW3610 driver
+        run: |
+          west init -l config
+          west update --fetch-opt=--filter=tree:0
+          west zephyr-export
+      - name: Instrument pinned driver without modifying production source
+        run: |
+          test "$(git -C zmk-pmw3610-driver rev-parse HEAD)" = 1d9c2c68ca76012e1b1e5f6ef02fa5eadc4ca399
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("zmk-pmw3610-driver/src/pmw3610.c")
+          s = p.read_text()
+          anchor = "static void pmw3610_async_init(struct k_work *work) {"
+          assert s.count(anchor) == 1
+          diag = r'''
+          /* Diagnostic only: sample motion burst independently of MOTION IRQ.
+           * No HID output and no extra writes to sensor registers. */
+          static const struct device *twist_diag_dev;
+          static uint32_t twist_diag_seq;
+          static void twist_diag_sample(struct k_work *work);
+          K_WORK_DELAYABLE_DEFINE(twist_diag_work, twist_diag_sample);
 
-  build:
-    needs: verify-pointing
-    uses: zmkfirmware/zmk/.github/workflows/build-user-config.yml@v0.3
-
-  verify-compiled-pointing:
-    needs: [verify-pointing, build]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+          static void twist_diag_sample(struct k_work *work) {
+              ARG_UNUSED(work);
+              uint8_t b[PMW3610_MAX_BURST_SIZE] = {0};
+              uint32_t seq = ++twist_diag_seq;
+              uint32_t ms = k_uptime_get_32();
+              int err = motion_burst_read(twist_diag_dev, b, sizeof(b));
+              if (err) {
+                  LOG_INF("TWERR,%u,%u,%d", seq, ms, err);
+              } else {
+                  int x = TOINT16(b[1] | ((b[3] & 0xF0) << 4), 12);
+                  int y = TOINT16(b[2] | ((b[3] & 0x0F) << 8), 12);
+                  unsigned int shutter = ((b[5] & 1U) << 8) | b[6];
+                  LOG_INF("TW,%u,%u,%u,%d,%d,%u,%u,%u,%u,%u",
+                          seq, ms, (unsigned int)b[0], x, y,
+                          (unsigned int)b[4], shutter, (unsigned int)b[7],
+                          (unsigned int)b[8], (unsigned int)b[9]);
+              }
+              k_work_schedule(&twist_diag_work, K_MSEC(40));
+          }
+          '''
+          s = s.replace(anchor, diag + "\n" + anchor)
+          anchor = 'LOG_INF("PMW3610 initialized");\n            set_interrupt(dev, true);'
+          assert s.count(anchor) == 1
+          s = s.replace(anchor, '''LOG_INF("PMW3610 initialized: TWIST DIAGNOSTIC; HID disabled");
+                      set_interrupt(dev, false);
+                      twist_diag_dev = dev;
+                      LOG_INF("TW_HEADER,seq,ms,motion,dx,dy,squal,shutter,pix_max,pix_avg,pix_min");
+                      k_work_schedule(&twist_diag_work, K_MSEC(40));''')
+          p.write_text(s)
+          PY
+          git -C zmk-pmw3610-driver diff --check
+      - name: Build USB-logging right half
+        run: |
+          west build -s zmk/app -d /tmp/twist-build -b nice_nano_v2 -S zmk-usb-logging -- -DZMK_CONFIG="$GITHUB_WORKSPACE/config" -DSHIELD=charybdis_right -DCONFIG_ZMK_STUDIO=n -DCONFIG_INPUT_LOG_LEVEL_INF=y -DCONFIG_LOG_BUFFER_SIZE=8192
+      - name: Verify diagnostic image and package
+        run: |
+          grep -qx 'CONFIG_ZMK_USB_LOGGING=y' /tmp/twist-build/zephyr/.config
+          grep -qx 'CONFIG_INPUT_LOG_LEVEL_INF=y' /tmp/twist-build/zephyr/.config
+          grep -aFq 'TW_HEADER,seq,ms,motion,dx,dy,squal,shutter,pix_max,pix_avg,pix_min' /tmp/twist-build/zephyr/zephyr.elf
+          mkdir -p firmware
+          cp /tmp/twist-build/zephyr/zmk.uf2 firmware/charybdis_right-twist-diagnostic.uf2
+          cd firmware
+          sha256sum *.uf2 > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
         with:
-          name: firmware
-          path: firmware
-      - name: Check generated UF2 device signatures match reference run
-        run: python3 scripts/check_compiled_pointing.py firmware
+          name: twist-diagnostic-right
+          path: firmware/
+          if-no-files-found: error
