@@ -39,6 +39,66 @@ jobs:
           static void twist_diag_sample(struct k_work *work);
           K_WORK_DELAYABLE_DEFINE(twist_diag_work, twist_diag_sample);
 
+          /* Parallel, non-overlapping experimental windows. No HID commands.
+           * Baseline: original DY rule. B25/B13: offline candidates fit on log 6.
+           * Mean magnitude uses integer Euclidean norm scaled by 100. */
+          struct twist_window {
+              int32_t sx, sy;
+              uint32_t mag100;
+              uint8_t count, active;
+          };
+          static struct twist_window tw25, tw13;
+          static uint32_t tw_prev_ms;
+          static uint32_t twist_isqrt(uint64_t n) {
+              uint32_t lo = 0, hi = 1U << 19;
+              while (lo + 1 < hi) {
+                  uint32_t mid = lo + (hi - lo) / 2;
+                  if (mid <= n / mid) lo = mid;
+                  else hi = mid;
+              }
+              return lo;
+          }
+          static void twist_reset(void) {
+              tw25 = (struct twist_window){0};
+              tw13 = (struct twist_window){0};
+              tw_prev_ms = 0;
+          }
+          static int twist_sign(int32_t x) { return (x > 0) - (x < 0); }
+          static void twist_window_add(struct twist_window *w, uint8_t n,
+                                       int x, int y, uint32_t mag100,
+                                       uint32_t seq, uint32_t ms) {
+              w->count++;
+              w->active += (x != 0 || y != 0);
+              w->sx += x;
+              w->sy += y;
+              w->mag100 += mag100;
+              if (w->count != n) return;
+              int32_t projection = w->sx + w->sy;
+              uint32_t abs_p = projection < 0 ? -projection : projection;
+              uint32_t abs_y = w->sy < 0 ? -w->sy : w->sy;
+              int baseline = 0, candidate = 0;
+              if (n == 25 && w->active * 100 < 80 * n && abs_y >= 20)
+                  baseline = twist_sign(w->sy);
+              if (w->mag100 <= 1200U * n &&
+                  ((n == 25 && w->active * 100 < 90 * n && abs_p * 10 >= 6 * n) ||
+                   (n == 13 && w->active * 100 < 85 * n && abs_p * 2 >= 3 * n)))
+                  candidate = twist_sign(projection);
+              LOG_INF("TWCLASS,%u,%u,%u,%u,%d,%d,%u,%d,%d",
+                      seq, ms, (unsigned int)n, (unsigned int)w->active,
+                      w->sx, w->sy, w->mag100, baseline, candidate);
+              *w = (struct twist_window){0};
+          }
+          static void twist_classify(int x, int y, uint32_t seq, uint32_t ms) {
+              if (tw_prev_ms && (uint32_t)(ms - tw_prev_ms) > 100U)
+                  twist_reset();
+              tw_prev_ms = ms;
+              /* 12-bit signed axes fit safely in int32_t before scaling. */
+              uint32_t sq = (uint32_t)(x*x + y*y);
+              uint32_t mag100 = twist_isqrt((uint64_t)sq * 10000U);
+              twist_window_add(&tw25, 25, x, y, mag100, seq, ms);
+              twist_window_add(&tw13, 13, x, y, mag100, seq, ms);
+          }
+
           static void twist_diag_sample(struct k_work *work) {
               ARG_UNUSED(work);
               uint8_t b[PMW3610_MAX_BURST_SIZE] = {0};
@@ -47,6 +107,7 @@ jobs:
               int err = motion_burst_read(twist_diag_dev, b, sizeof(b));
               if (err) {
                   LOG_INF("TWERR,%u,%u,%d", seq, ms, err);
+                  twist_reset();
               } else {
                   int x = TOINT16(b[1] | ((b[3] & 0xF0) << 4), 12);
                   int y = TOINT16(b[2] | ((b[3] & 0x0F) << 8), 12);
@@ -55,6 +116,7 @@ jobs:
                           seq, ms, (unsigned int)b[0], x, y,
                           (unsigned int)b[4], shutter, (unsigned int)b[7],
                           (unsigned int)b[8], (unsigned int)b[9]);
+                  twist_classify(x, y, seq, ms);
               }
               k_work_schedule(&twist_diag_work, K_MSEC(40));
           }
@@ -66,6 +128,7 @@ jobs:
                       set_interrupt(dev, false);
                       twist_diag_dev = dev;
                       LOG_INF("TW_HEADER,seq,ms,motion,dx,dy,squal,shutter,pix_max,pix_avg,pix_min");
+                      LOG_INF("TWCLASS_HEADER,seq,ms,n,active,sum_dx,sum_dy,sum_mag100,baseline,candidate");
                       k_work_schedule(&twist_diag_work, K_MSEC(40));''')
           p.write_text(s)
           PY
@@ -78,12 +141,13 @@ jobs:
           grep -qx 'CONFIG_ZMK_USB_LOGGING=y' /tmp/twist-build/zephyr/.config
           grep -qx 'CONFIG_INPUT_LOG_LEVEL_INF=y' /tmp/twist-build/zephyr/.config
           grep -aFq 'TW_HEADER,seq,ms,motion,dx,dy,squal,shutter,pix_max,pix_avg,pix_min' /tmp/twist-build/zephyr/zmk.elf
+          grep -aFq 'TWCLASS_HEADER,seq,ms,n,active,sum_dx,sum_dy,sum_mag100,baseline,candidate' /tmp/twist-build/zephyr/zmk.elf
           mkdir -p firmware
-          cp /tmp/twist-build/zephyr/zmk.uf2 firmware/charybdis_right-twist-diagnostic.uf2
+          cp /tmp/twist-build/zephyr/zmk.uf2 firmware/charybdis_right-twist-classifier-v2.uf2
           cd firmware
           sha256sum *.uf2 > SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: twist-diagnostic-right
+          name: twist-classifier-v2-right
           path: firmware/
           if-no-files-found: error
