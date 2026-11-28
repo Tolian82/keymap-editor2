@@ -1,4 +1,4 @@
-name: PMW3610 twist diagnostics (right only)
+name: PMW3610 frame diagnostics V3 (right only)
 
 on:
   push:
@@ -32,104 +32,115 @@ jobs:
           anchor = "static void pmw3610_async_init(struct k_work *work) {"
           assert s.count(anchor) == 1
           diag = r'''
-          /* Diagnostic only: sample motion burst independently of MOTION IRQ.
-           * No HID output and no extra writes to sensor registers. */
-          static const struct device *twist_diag_dev;
-          static uint32_t twist_diag_seq;
-          static void twist_diag_sample(struct k_work *work);
-          K_WORK_DELAYABLE_DEFINE(twist_diag_work, twist_diag_sample);
+          /* Frame-only diagnostic. PMW3610 R2.4 p17 FRAME_GRAB.
+           * No navigation, no normal motion IRQ or HID reports.
+           * Shared SDIO burst is experimental on this board. */
+          #define TF_PIXELS 484
+          #define TF_ROWPAIR 44
+          #define TF_LIMIT 3000
+          static const struct device *tf_dev;
+          static uint8_t tf_pixels[TF_PIXELS];
+          static uint32_t tf_seq;
+          static void tf_sample(struct k_work *work);
+          K_WORK_DELAYABLE_DEFINE(tf_work, tf_sample);
 
-          /* Parallel, non-overlapping experimental windows. No HID commands.
-           * Baseline: original DY rule. B25/B13: offline candidates fit on log 6.
-           * Mean magnitude uses integer Euclidean norm scaled by 100. */
-          struct twist_window {
-              int32_t sx, sy;
-              uint32_t mag100;
-              uint8_t count, active;
-          };
-          static struct twist_window tw25, tw13;
-          static uint32_t tw_prev_ms;
-          static uint32_t twist_isqrt(uint64_t n) {
-              uint32_t lo = 0, hi = 1U << 19;
-              while (lo + 1 < hi) {
-                  uint32_t mid = lo + (hi - lo) / 2;
-                  if (mid <= n / mid) lo = mid;
-                  else hi = mid;
+          /* Keep CS asserted across chunks, each below EasyDMA 255 bytes. */
+          static int tf_burst(const struct device *dev) {
+              const struct pixart_config *cfg = dev->config;
+              uint8_t addr = PMW3610_REG_MOTION_BURST;
+              const struct spi_buf txb = {.buf = &addr, .len = 1};
+              const struct spi_buf_set tx = {.buffers = &txb, .count = 1};
+              int err = spi_cs_ctrl(dev, true);
+              if (!err) err = spi_write_dt(&cfg->bus, &tx);
+              if (!err) {
+                  k_busy_wait(T_SRAD_MOTBR);
+                  for (size_t off = 0; off < TF_PIXELS && !err;) {
+                      size_t len = MIN(240U, TF_PIXELS - off);
+                      const struct spi_buf rb = {.buf = tf_pixels + off, .len = len};
+                      const struct spi_buf_set rx = {.buffers = &rb, .count = 1};
+                      err = spi_read_dt(&cfg->bus, &rx);
+                      off += len;
+                  }
               }
-              return lo;
-          }
-          static void twist_reset(void) {
-              tw25 = (struct twist_window){0};
-              tw13 = (struct twist_window){0};
-              tw_prev_ms = 0;
-          }
-          static int twist_sign(int32_t x) { return (x > 0) - (x < 0); }
-          static void twist_window_add(struct twist_window *w, uint8_t n,
-                                       int x, int y, uint32_t mag100,
-                                       uint32_t seq, uint32_t ms) {
-              w->count++;
-              w->active += (x != 0 || y != 0);
-              w->sx += x;
-              w->sy += y;
-              w->mag100 += mag100;
-              if (w->count != n) return;
-              int32_t projection = w->sx + w->sy;
-              uint32_t abs_p = projection < 0 ? -projection : projection;
-              uint32_t abs_y = w->sy < 0 ? -w->sy : w->sy;
-              int baseline = 0, candidate = 0;
-              if (n == 25 && w->active * 100 < 80 * n && abs_y >= 20)
-                  baseline = twist_sign(w->sy);
-              if (w->mag100 <= 1200U * n &&
-                  ((n == 25 && w->active * 100 < 90 * n && abs_p * 10 >= 6 * n) ||
-                   (n == 13 && w->active * 100 < 85 * n && abs_p * 2 >= 3 * n)))
-                  candidate = twist_sign(projection);
-              LOG_INF("TWCLASS,%u,%u,%u,%u,%d,%d,%u,%d,%d",
-                      seq, ms, (unsigned int)n, (unsigned int)w->active,
-                      w->sx, w->sy, w->mag100, baseline, candidate);
-              *w = (struct twist_window){0};
-          }
-          static void twist_classify(int x, int y, uint32_t seq, uint32_t ms) {
-              if (tw_prev_ms && (uint32_t)(ms - tw_prev_ms) > 100U)
-                  twist_reset();
-              tw_prev_ms = ms;
-              /* 12-bit signed axes fit safely in int32_t before scaling. */
-              uint32_t sq = (uint32_t)(x*x + y*y);
-              uint32_t mag100 = twist_isqrt((uint64_t)sq * 10000U);
-              twist_window_add(&tw25, 25, x, y, mag100, seq, ms);
-              twist_window_add(&tw13, 13, x, y, mag100, seq, ms);
+              int cs_err = spi_cs_ctrl(dev, false);
+              k_busy_wait(T_BEXIT);
+              return err ? err : cs_err;
           }
 
-          static void twist_diag_sample(struct k_work *work) {
+          static void tf_stop(int err) {
+              /* No navigation is resumed: full reset is required by datasheet.
+               * Reboot/power-cycle to leave the session. Disable SPI clock. */
+              spi_cs_ctrl(tf_dev, false);
+              int cleanup = _reg_write(tf_dev, PMW3610_REG_SPI_CLK_ON_REQ,
+                                       PMW3610_SPI_CLOCK_CMD_DISABLE);
+              spi_cs_ctrl(tf_dev, false);
+              LOG_INF("TFSTOP,%u,%d,%d", tf_seq, err, cleanup);
+          }
+
+          static void tf_sample(struct k_work *work) {
               ARG_UNUSED(work);
-              uint8_t b[PMW3610_MAX_BURST_SIZE] = {0};
-              uint32_t seq = ++twist_diag_seq;
-              uint32_t ms = k_uptime_get_32();
-              int err = motion_burst_read(twist_diag_dev, b, sizeof(b));
-              if (err) {
-                  LOG_INF("TWERR,%u,%u,%d", seq, ms, err);
-                  twist_reset();
-              } else {
-                  int x = TOINT16(b[1] | ((b[3] & 0xF0) << 4), 12);
-                  int y = TOINT16(b[2] | ((b[3] & 0x0F) << 8), 12);
-                  unsigned int shutter = ((b[5] & 1U) << 8) | b[6];
-                  LOG_INF("TW,%u,%u,%u,%d,%d,%u,%u,%u,%u,%u",
-                          seq, ms, (unsigned int)b[0], x, y,
-                          (unsigned int)b[4], shutter, (unsigned int)b[7],
-                          (unsigned int)b[8], (unsigned int)b[9]);
-                  twist_classify(x, y, seq, ms);
+              if (tf_seq >= TF_LIMIT) {
+                  tf_stop(0);
+                  return;
               }
-              k_work_schedule(&twist_diag_work, K_MSEC(40));
+              uint32_t seq = ++tf_seq;
+              uint32_t start = k_uptime_get_32();
+              int err;
+              /* The first force-run write occurs immediately after stock init.
+               * Re-arm using the documented sequence for each frame. */
+              err = reg_write(tf_dev, PMW3610_REG_PERFORMANCE, 0xF1);
+              if (!err && seq == 1) k_sleep(K_MSEC(800));
+              if (!err) err = _reg_write(tf_dev, PMW3610_REG_SPI_CLK_ON_REQ,
+                                         PMW3610_SPI_CLOCK_CMD_ENABLE);
+              if (!err) k_busy_wait(300);
+              if (!err) err = _reg_write(tf_dev, 0x32, 0x10);
+              if (!err) err = _reg_write(tf_dev, PMW3610_REG_FRAME_GRAB, 0x80);
+              if (!err) {
+                  k_sleep(K_MSEC(10));
+                  err = tf_burst(tf_dev);
+              }
+              if (err) {
+                  LOG_ERR("TFERR,%u,%u,%d", seq, k_uptime_get_32(), err);
+                  tf_stop(err);
+                  return;
+              }
+              uint32_t end = k_uptime_get_32();
+              uint32_t hash = 2166136261U;
+              unsigned int min = 255, max = 0, sum = 0;
+              for (size_t i = 0; i < TF_PIXELS; i++) {
+                  unsigned int v = tf_pixels[i];
+                  min = MIN(min, v);
+                  max = MAX(max, v);
+                  sum += v;
+                  hash = (hash ^ v) * 16777619U;
+              }
+              /* Small numeric-only chunks avoid deferred-log string lifetime
+               * and permit host-side reassembly and checksum validation.
+               * Each line has 11 packed 32-bit words = 44 bytes, MSB first. */
+              for (size_t off = 0; off < TF_PIXELS; off += TF_ROWPAIR) {
+                  uint32_t w[11];
+                  for (size_t i = 0; i < 11; i++) {
+                      const uint8_t *p = tf_pixels + off + 4*i;
+                      w[i] = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+                             ((uint32_t)p[2] << 8) | p[3];
+                  }
+                  LOG_INF("TF,%u,%u,%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x",
+                          seq, (unsigned int)off, w[0], w[1], w[2], w[3],
+                          w[4], w[5], w[6], w[7], w[8], w[9], w[10]);
+              }
+              LOG_INF("TFEND,%u,%u,%u,%u,%u,%u,%08x",
+                      seq, end, end-start, min, max, sum, hash);
+              k_work_schedule(&tf_work, K_MSEC(50));
           }
           '''
           s = s.replace(anchor, diag + "\n" + anchor)
           anchor = 'LOG_INF("PMW3610 initialized");\n            set_interrupt(dev, true);'
           assert s.count(anchor) == 1
-          s = s.replace(anchor, '''LOG_INF("PMW3610 initialized: TWIST DIAGNOSTIC; HID disabled");
+          s = s.replace(anchor, '''LOG_INF("PMW3610 initialized: FRAME ONLY; HID disabled");
                       set_interrupt(dev, false);
-                      twist_diag_dev = dev;
-                      LOG_INF("TW_HEADER,seq,ms,motion,dx,dy,squal,shutter,pix_max,pix_avg,pix_min");
-                      LOG_INF("TWCLASS_HEADER,seq,ms,n,active,sum_dx,sum_dy,sum_mag100,baseline,candidate");
-                      k_work_schedule(&twist_diag_work, K_MSEC(40));''')
+                      tf_dev = dev;
+                      LOG_INF("TF_HEADER,22,22,RAW8,44,FNV1A32");
+                      k_work_schedule(&tf_work, K_NO_WAIT);''')
           p.write_text(s)
           PY
           git -C zmk-pmw3610-driver diff --check
@@ -140,14 +151,14 @@ jobs:
         run: |
           grep -qx 'CONFIG_ZMK_USB_LOGGING=y' /tmp/twist-build/zephyr/.config
           grep -qx 'CONFIG_INPUT_LOG_LEVEL_INF=y' /tmp/twist-build/zephyr/.config
-          grep -aFq 'TW_HEADER,seq,ms,motion,dx,dy,squal,shutter,pix_max,pix_avg,pix_min' /tmp/twist-build/zephyr/zmk.elf
-          grep -aFq 'TWCLASS_HEADER,seq,ms,n,active,sum_dx,sum_dy,sum_mag100,baseline,candidate' /tmp/twist-build/zephyr/zmk.elf
+          grep -aFq 'TF_HEADER,22,22,RAW8,44,FNV1A32' /tmp/twist-build/zephyr/zmk.elf
+          grep -aFq 'TFEND,%u,%u,%u,%u,%u,%u,%08x' /tmp/twist-build/zephyr/zmk.elf
           mkdir -p firmware
-          cp /tmp/twist-build/zephyr/zmk.uf2 firmware/charybdis_right-twist-classifier-v2.uf2
+          cp /tmp/twist-build/zephyr/zmk.uf2 firmware/charybdis_right-frame-diagnostic-v3.uf2
           cd firmware
           sha256sum *.uf2 > SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: twist-classifier-v2-right
+          name: frame-diagnostic-v3-right
           path: firmware/
           if-no-files-found: error
