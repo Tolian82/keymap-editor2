@@ -77,7 +77,7 @@ jobs:
         run: |
           grep -qx 'CONFIG_ZMK_USB_LOGGING=y' /tmp/twist-build/zephyr/.config
           grep -qx 'CONFIG_INPUT_LOG_LEVEL_INF=y' /tmp/twist-build/zephyr/.config
-          grep -aFq 'TW_HEADER,seq,ms,motion,dx,dy,squal,shutter,pix_max,pix_avg,pix_min' /tmp/twist-build/zephyr/zephyr.elf
+          grep -aFq 'TW_HEADER,seq,ms,motion,dx,dy,squal,shutter,pix_max,pix_avg,pix_min' /tmp/twist-build/zephyr/zmk.elf
           mkdir -p firmware
           cp /tmp/twist-build/zephyr/zmk.uf2 firmware/charybdis_right-twist-diagnostic.uf2
           cd firmware
